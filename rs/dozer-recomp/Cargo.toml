@@ -1,0 +1,11 @@
+[package]
+name = "dozer-recomp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Profiles Drill Dozer in the interpreter and emits its recompiled C"
+
+[dependencies]
+armv4t = { path = "../../third_party/gba-recomp/crates/armv4t" }
+gba-core = { path = "../../third_party/gba-recomp/crates/gba-core" }
+recomp-core = { path = "../../third_party/gba-recomp/crates/recomp-core" }

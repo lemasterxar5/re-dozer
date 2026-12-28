@@ -1,0 +1,19 @@
+[package]
+name = "dozer-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Drill Dozer runtime: gba-core machine + native block dispatch behind a C ABI"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["host"]
+# PC test bench: std, plus the software PPU used as the reference image.
+host = ["gba-core/std", "gba-core/soft-ppu"]
+# Console: no std, no software PPU. The host C runtime provides malloc/libm.
+nx = []
+
+[dependencies]
+gba-core = { path = "../../third_party/gba-recomp/crates/gba-core", default-features = false }

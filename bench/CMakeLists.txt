@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.21)
+project(DozerBench LANGUAGES C CXX)
+# PC test bench: the same core, the same recompiled code and the same shaders as
+# the console build, checked against the interpreter and the software PPU.
+set(DOZER_CORE "" CACHE FILEPATH "libdozer_core.a for this PC")
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/game.cmake)
+target_compile_options(dozer_game PRIVATE -O1)
+if(NOT DOZER_GAME_ONLY)
+add_executable(bench bench.cpp gl_ppu.cpp ../switch/source/frame_data.cpp ../switch/source/scene.cpp ../switch/source/cheats.cpp ../switch/source/ui.cpp ../switch/source/menu.cpp ../switch/source/language.cpp)
+set_target_properties(bench PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(bench PRIVATE ../switch/include)
+target_compile_definitions(bench PRIVATE SHADER_DIR="${CMAKE_CURRENT_LIST_DIR}/../switch/shaders")
+target_compile_options(bench PRIVATE -O2 -Wall -Wextra)
+target_link_options(bench PRIVATE -static)
+target_link_libraries(bench PRIVATE dozer_game "${DOZER_CORE}" opengl32 gdi32 user32 ws2_32 userenv ntdll bcrypt synchronization)
+endif()

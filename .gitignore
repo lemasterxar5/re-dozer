@@ -1,0 +1,16 @@
+# Nothing of the game goes in here: images, saves, and the code made from them.
+*.gba
+*.sav
+*.state*
+*.nro
+*.nso
+*.keys
+/generated/*
+!/generated/seeds/
+/build/
+/dist/
+/third_party/
+target/
+__pycache__/
+*.pyc
+*.log

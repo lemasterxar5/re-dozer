@@ -1,0 +1,1949 @@
+diff --git a/crates/armv4t/src/disasm.rs b/crates/armv4t/src/disasm.rs
+index 07f02f1..0ea3326 100644
+--- a/crates/armv4t/src/disasm.rs
++++ b/crates/armv4t/src/disasm.rs
+@@ -7,7 +7,11 @@
+ //! decoder actually produced.
+ 
+ use crate::*;
+-use std::fmt::Write as _;
++use alloc::{
++    format,
++    string::String,
++};
++use core::fmt::Write as _;
+ 
+ const REG_NAMES: [&str; 16] = [
+     "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr",
+diff --git a/crates/armv4t/src/lib.rs b/crates/armv4t/src/lib.rs
+index d7b32b7..7342aea 100644
+--- a/crates/armv4t/src/lib.rs
++++ b/crates/armv4t/src/lib.rs
+@@ -15,6 +15,10 @@
+ //! `Shift::Imm { Lsr|Asr, amount: 0 }` means a shift by 32, and
+ //! `Shift::Imm { Ror, amount: 0 }` means RRX — exactly as in the ARM ARM.
+ 
++#![cfg_attr(not(test), no_std)]
++
++extern crate alloc;
++
+ mod arm;
+ mod disasm;
+ mod thumb;
+diff --git a/crates/gba-core/Cargo.toml b/crates/gba-core/Cargo.toml
+index 966da85..9bd1c77 100644
+--- a/crates/gba-core/Cargo.toml
++++ b/crates/gba-core/Cargo.toml
+@@ -5,6 +5,14 @@ edition.workspace = true
+ license.workspace = true
+ description = "GBA machine model: ARM7TDMI interpreter, memory map, hardware"
+ 
++[features]
++default = ["std", "soft-ppu"]
++# Host OS services: diagnostics through environment variables, wall clock.
++std = []
++# The software scanline renderer. A GPU frontend drops it and draws from
++# the per-line capture (`vcap`) instead.
++soft-ppu = []
++
+ [dependencies]
+ armv4t = { path = "../armv4t" }
+ 
+diff --git a/crates/gba-core/src/apu.rs b/crates/gba-core/src/apu.rs
+index 818efb0..7d512d6 100644
+--- a/crates/gba-core/src/apu.rs
++++ b/crates/gba-core/src/apu.rs
+@@ -12,6 +12,9 @@
+ //!   ch4:             0x78 len/env,  0x7C poly/ctl
+ //!   master: 0x80 SOUNDCNT_L, 0x82 SOUNDCNT_H (PSG volume), 0x84 X.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ const DUTY: [[i16; 8]; 4] = [
+     [-8, -8, -8, -8, -8, -8, -8, 8],
+     [8, -8, -8, -8, -8, -8, -8, 8],
+@@ -359,6 +362,16 @@ impl Apu {
+     }
+ }
+ 
++crate::sync_fields!(Envelope { volume, increase, period, timer });
++crate::sync_fields!(Square {
++    on, duty, phase, acc, freq, env, length, use_length, sweep_shift, sweep_decrease,
++    sweep_period, sweep_timer
++});
++crate::sync_fields!(Apu {
++    sq, wave_on, wave_pos, wave_acc, wave_freq, wave_shift, wave_dim64, noise_on, noise_lfsr,
++    noise_acc, noise_env, noise_div, noise_width7, frame_acc
++});
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/gba-core/src/backup.rs b/crates/gba-core/src/backup.rs
+index c254e2e..7a2d33c 100644
+--- a/crates/gba-core/src/backup.rs
++++ b/crates/gba-core/src/backup.rs
+@@ -15,6 +15,9 @@
+ //! `10 addr data64 stop` = write. The address width (6 vs 14 bits) is how
+ //! 512-byte and 8-KB parts differ; we infer it from the request length.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum BackupKind {
+     None,
+diff --git a/crates/gba-core/src/bus.rs b/crates/gba-core/src/bus.rs
+index c61a196..26608c1 100644
+--- a/crates/gba-core/src/bus.rs
++++ b/crates/gba-core/src/bus.rs
+@@ -4,6 +4,9 @@
+ //! for misaligned loads (rotated reads, LDRSH degradation) are instruction
+ //! semantics and live in `exec`, which masks addresses before calling here.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ pub trait Bus {
+     fn read8(&mut self, addr: u32) -> u8;
+     fn write8(&mut self, addr: u32, value: u8);
+@@ -37,6 +40,12 @@ pub trait Bus {
+     /// SWI 0x02 Halt: sleep until any enabled interrupt is latched.
+     fn hle_halt(&mut self) {}
+ 
++    /// SWI 0x03 Stop: like Halt, but only a keypad, serial or cartridge
++    /// interrupt wakes the machine.
++    fn hle_stop(&mut self) {
++        self.hle_halt();
++    }
++
+     /// SWI 0x04/0x05 IntrWait, one iteration of the BIOS loop: handle the
+     /// (first-call-only) discard, then check the flags at 0x03007FF8.
+     /// Returns true when the wait is satisfied (matched flags consumed) —
+@@ -47,6 +56,19 @@ pub trait Bus {
+         true
+     }
+ 
++    /// Cycles still to spend in the BIOS call at `at` (its address and stack
++    /// pointer) that [`Bus::hle_spend`] could not finish; 0 for a new call.
++    fn hle_unspent(&mut self, _at: (u32, u32)) -> u64 {
++        0
++    }
++
++    /// Spend the time a BIOS call takes. Returns false when an event (which
++    /// may raise an interrupt) comes first: the caller must rewind so the SWI
++    /// re-executes and spends the rest, like the interruptible BIOS code.
++    fn hle_spend(&mut self, _at: (u32, u32), _cycles: u64) -> bool {
++        true
++    }
++
+     /// Called for a SWI the HLE layer doesn't implement. Returning true
+     /// suppresses the exception (sensible when no BIOS image is loaded —
+     /// vectoring into zeroed memory is strictly worse than a no-op).
+diff --git a/crates/gba-core/src/capi.rs b/crates/gba-core/src/capi.rs
+index 93eb0c7..044527f 100644
+--- a/crates/gba-core/src/capi.rs
++++ b/crates/gba-core/src/capi.rs
+@@ -11,6 +11,9 @@
+ //! key format the block lookup table uses. Interrupt delivery and the
+ //! IRQ-return stub stay in the host loop at block boundaries.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::exec;
+ use crate::machine::Machine;
+ 
+@@ -41,9 +44,9 @@ pub struct RtApi {
+ }
+ 
+ const _: () = {
+-    assert!(std::mem::offset_of!(Machine, cpu) == 0);
+-    assert!(std::mem::offset_of!(crate::cpu::Cpu, regs) == 0);
+-    assert!(std::mem::offset_of!(crate::cpu::Cpu, cpsr) == 64);
++    assert!(core::mem::offset_of!(Machine, cpu) == 0);
++    assert!(core::mem::offset_of!(crate::cpu::Cpu, regs) == 0);
++    assert!(core::mem::offset_of!(crate::cpu::Cpu, cpsr) == 64);
+ };
+ 
+ macro_rules! mach {
+diff --git a/crates/gba-core/src/compat.rs b/crates/gba-core/src/compat.rs
+new file mode 100644
+index 0000000..4a54cd9
+--- /dev/null
++++ b/crates/gba-core/src/compat.rs
+@@ -0,0 +1,104 @@
++//! std / no_std seam. The desktop build is unchanged (`std` feature, on by
++//! default); a console build drops `std` and takes its allocator and libm
++//! from the host runtime.
++
++/// True when a diagnostic environment variable is set (never on no_std).
++#[cfg(feature = "std")]
++pub fn env_flag(name: &str) -> bool {
++    std::env::var_os(name).is_some()
++}
++#[cfg(not(feature = "std"))]
++#[inline(always)]
++pub fn env_flag(_name: &str) -> bool {
++    false
++}
++
++#[cfg(not(feature = "std"))]
++macro_rules! eprintln {
++    ($($t:tt)*) => {{ let _ = core::format_args!($($t)*); }};
++}
++
++#[cfg(feature = "std")]
++#[allow(unused_imports)]
++pub mod prelude {}
++
++#[cfg(not(feature = "std"))]
++#[allow(unused_imports)]
++pub mod prelude {
++    pub use super::FloatMath;
++    pub use alloc::boxed::Box;
++    pub use alloc::format;
++    pub use alloc::string::{String, ToString};
++    pub use alloc::vec;
++    pub use alloc::vec::Vec;
++}
++
++#[cfg(not(feature = "std"))]
++mod libm {
++    extern "C" {
++        pub fn sqrt(x: f64) -> f64;
++        pub fn atan(x: f64) -> f64;
++        pub fn atan2(y: f64, x: f64) -> f64;
++        pub fn sin(x: f64) -> f64;
++        pub fn cos(x: f64) -> f64;
++        pub fn exp2(x: f64) -> f64;
++        pub fn floor(x: f64) -> f64;
++        pub fn round(x: f64) -> f64;
++    }
++}
++
++/// The float methods `core` lacks, backed by the C runtime's libm.
++#[cfg(not(feature = "std"))]
++pub trait FloatMath: Sized {
++    fn sqrt(self) -> Self;
++    fn atan(self) -> Self;
++    fn atan2(self, x: Self) -> Self;
++    fn sin_cos(self) -> (Self, Self);
++    fn exp2(self) -> Self;
++    fn floor(self) -> Self;
++    fn round(self) -> Self;
++}
++
++#[cfg(not(feature = "std"))]
++macro_rules! float_math {
++    ($t:ty) => {
++        impl FloatMath for $t {
++            fn sqrt(self) -> Self {
++                unsafe { libm::sqrt(self as f64) as $t }
++            }
++            fn atan(self) -> Self {
++                unsafe { libm::atan(self as f64) as $t }
++            }
++            fn atan2(self, x: Self) -> Self {
++                unsafe { libm::atan2(self as f64, x as f64) as $t }
++            }
++            fn sin_cos(self) -> (Self, Self) {
++                unsafe { (libm::sin(self as f64) as $t, libm::cos(self as f64) as $t) }
++            }
++            fn exp2(self) -> Self {
++                unsafe { libm::exp2(self as f64) as $t }
++            }
++            fn floor(self) -> Self {
++                unsafe { libm::floor(self as f64) as $t }
++            }
++            fn round(self) -> Self {
++                unsafe { libm::round(self as f64) as $t }
++            }
++        }
++    };
++}
++#[cfg(not(feature = "std"))]
++float_math!(f32);
++#[cfg(not(feature = "std"))]
++float_math!(f64);
++
++/// Stand-in for the `OnceLock<bool>` trace gates: always off.
++#[cfg(not(feature = "std"))]
++pub struct NoTrace;
++#[cfg(not(feature = "std"))]
++impl NoTrace {
++    #[inline(always)]
++    pub fn get_or_init(&self, _f: impl FnOnce() -> bool) -> &'static bool {
++        &false
++    }
++}
+diff --git a/crates/gba-core/src/cpu.rs b/crates/gba-core/src/cpu.rs
+index 4aafcdb..9618475 100644
+--- a/crates/gba-core/src/cpu.rs
++++ b/crates/gba-core/src/cpu.rs
+@@ -1,5 +1,8 @@
+ //! ARM7TDMI register file, CPSR/SPSR, and mode banking.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ /// CPSR bit positions.
+ pub const FLAG_N: u32 = 1 << 31;
+ pub const FLAG_Z: u32 = 1 << 30;
+@@ -257,3 +260,7 @@ impl Default for Cpu {
+         Cpu::new()
+     }
+ }
++
++crate::sync_fields!(Cpu {
++    regs, cpsr, branch, bank_r13, bank_r14, spsr, usr_r8_12, fiq_r8_12
++});
+diff --git a/crates/gba-core/src/engine.rs b/crates/gba-core/src/engine.rs
+index 2444236..f8343eb 100644
+--- a/crates/gba-core/src/engine.rs
++++ b/crates/gba-core/src/engine.rs
+@@ -6,6 +6,9 @@
+ //! arm (M4A today, GAX next) and is surfaced as a diagnostic either
+ //! way.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::mp2k::{self, Mp2kSig};
+ 
+ #[derive(Debug, Clone, PartialEq)]
+diff --git a/crates/gba-core/src/exec.rs b/crates/gba-core/src/exec.rs
+index 97e3091..a6a2878 100644
+--- a/crates/gba-core/src/exec.rs
++++ b/crates/gba-core/src/exec.rs
+@@ -3,6 +3,9 @@
+ //! here is either from the ARM ARM (DDI 0100), the ARM7TDMI TRM, or the hardware reference's
+ //! "ARM CPU Reference", and the recompiler must match it.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use armv4t::{
+     decode_arm, decode_thumb, AluOp, Cond, Instr, MemOffset, MemWidth, Op, Operand2, Shift,
+     ShiftKind, LR, PC,
+diff --git a/crates/gba-core/src/gax.rs b/crates/gba-core/src/gax.rs
+index f0d0ba5..9457de6 100644
+--- a/crates/gba-core/src/gax.rs
++++ b/crates/gba-core/src/gax.rs
+@@ -15,6 +15,9 @@
+ //! signed 8-bit samples, optional linear interpolation, and a simple
+ //! feedback-delay echo whose voices route to a separate accumulator.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::mp2k::MemView;
+ use crate::shadow::{Judgement, Verifier};
+ 
+@@ -276,7 +279,7 @@ impl GaxHle {
+             win_len: f64::MAX,
+             gtick: 0.0,
+             mix_hold: (0.0, 0.0),
+-            trace: std::env::var_os("RECOMP_GAX_TRACE").is_some(),
++            trace: crate::compat::env_flag("RECOMP_GAX_TRACE"),
+             trace_acc: Vec::new(),
+             v3_work: 0,
+             v3_hooks: [0; 3],
+diff --git a/crates/gba-core/src/hle.rs b/crates/gba-core/src/hle.rs
+index 7d77f41..887e40f 100644
+--- a/crates/gba-core/src/hle.rs
++++ b/crates/gba-core/src/hle.rs
+@@ -5,12 +5,88 @@
+ //! clobbers. Functions not yet handled return `false` and take the real
+ //! SWI exception path (which requires a loaded BIOS image).
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::bus::Bus;
+ use crate::cpu::Cpu;
+ 
++/// Cycles of one access from BIOS code: 16-bit EWRAM and cartridge buses with
++/// their usual wait states, everything else at full speed.
++fn wait(addr: u32, word: bool) -> u64 {
++    match (addr >> 24, word) {
++        (0x2, false) => 3,
++        (0x2, true) => 6,
++        (0x5 | 0x6, true) => 2,
++        (0x8..=0xD, false) => 4,
++        (0x8..=0xD, true) => 6,
++        _ => 1,
++    }
++}
++
++/// The calls that work through memory. They take long enough for a game to
++/// notice: a queue its VBlank handler empties meanwhile, a frame counter, the
++/// music. Returns the cycles, or None for the other calls.
++fn memory_call<B: Bus>(cpu: &mut Cpu, bus: &mut B, num: u32) -> Option<u64> {
++    let (src, dst, control) = (cpu.regs[0], cpu.regs[1], cpu.regs[2]);
++    let fill = control & (1 << 24) != 0;
++    let count = (control & 0x1F_FFFF) as u64;
++    Some(match num {
++        0x0B => {
++            cpu_set(cpu, bus);
++            let word = control & (1 << 26) != 0;
++            let read = if fill { 0 } else { wait(src, word) + 2 };
++            30 + count * (read + wait(dst, word) + 5)
++        }
++        0x0C => {
++            cpu_fast_set(cpu, bus);
++            // Bursts of eight words: the cartridge's sequential rate.
++            let read = match src >> 24 {
++                _ if fill => 0,
++                0x8..=0xD => 4,
++                _ => wait(src, true),
++            };
++            30 + count.div_ceil(8) * (8 * (read + wait(dst, true)) + 8)
++        }
++        0x11 | 0x12 => lz77_uncomp(cpu, bus),
++        0x13 => huff_uncomp(cpu, bus),
++        0x14 | 0x15 => rl_uncomp(cpu, bus),
++        _ => return None,
++    })
++}
++
+ /// Attempt to handle BIOS call `num`. Returns true if fully handled.
+ pub fn bios_call<B: Bus>(cpu: &mut Cpu, bus: &mut B, num: u32) -> bool {
++    if let 0x0B | 0x0C | 0x11..=0x15 = num {
++        // The work is done at once, then its time passes; interrupts are
++        // served meanwhile.
++        let at = (cpu.regs[15], cpu.regs[13]);
++        let cycles = match bus.hle_unspent(at) {
++            0 => memory_call(cpu, bus, num).unwrap_or(0),
++            left => left,
++        };
++        if !bus.hle_spend(at, cycles) {
++            cpu.branch = Some(cpu.regs[15]);
++        }
++        return true;
++    }
+     match num {
++        0x00 => {
++            // SoftReset: clear the BIOS work area, reset the stacks and
++            // restart from the cartridge, or from EWRAM when the flag byte
++            // at 0x03007FFA is set.
++            let ram = bus.read8(0x0300_7FFA) != 0;
++            for a in (0x0300_7E00u32..0x0300_8000).step_by(4) {
++                bus.write32(a, 0);
++            }
++            *cpu = Cpu::new();
++            cpu.branch = Some(if ram { 0x0200_0000 } else { 0x0800_0000 });
++            true
++        }
++        0x03 => {
++            bus.hle_stop();
++            true
++        }
+         0x02 => {
+             bus.hle_halt();
+             true
+@@ -45,14 +121,14 @@ pub fn bios_call<B: Bus>(cpu: &mut Cpu, bus: &mut B, num: u32) -> bool {
+         0x09 => {
+             // ArcTan(r0 = tan, 1.14 fixed) -> r0 = angle (-0x4000..0x4000).
+             let t = cpu.regs[0] as i16 as f64 / 16384.0;
+-            cpu.regs[0] = ((t.atan() / std::f64::consts::PI) * 32768.0) as i32 as u32;
++            cpu.regs[0] = ((t.atan() / core::f64::consts::PI) * 32768.0) as i32 as u32;
+             true
+         }
+         0x0A => {
+             // ArcTan2(r0 = x, r1 = y), 1.14 fixed -> r0 = angle 0..0xFFFF.
+             let x = cpu.regs[0] as i16 as f64;
+             let y = cpu.regs[1] as i16 as f64;
+-            let angle = y.atan2(x) / (2.0 * std::f64::consts::PI) * 65536.0;
++            let angle = y.atan2(x) / (2.0 * core::f64::consts::PI) * 65536.0;
+             cpu.regs[0] = (angle as i32 as u32) & 0xFFFF;
+             true
+         }
+@@ -60,8 +136,6 @@ pub fn bios_call<B: Bus>(cpu: &mut Cpu, bus: &mut B, num: u32) -> bool {
+             register_ram_reset(cpu, bus);
+             true
+         }
+-        0x0B => cpu_set(cpu, bus),
+-        0x0C => cpu_fast_set(cpu, bus),
+         0x0D => {
+             cpu.regs[0] = 0xBAAE_187F; // GetBiosChecksum
+             true
+@@ -78,18 +152,6 @@ pub fn bios_call<B: Bus>(cpu: &mut Cpu, bus: &mut B, num: u32) -> bool {
+             bit_unpack(cpu, bus);
+             true
+         }
+-        0x11 | 0x12 => {
+-            lz77_uncomp(cpu, bus);
+-            true
+-        }
+-        0x13 => {
+-            huff_uncomp(cpu, bus);
+-            true
+-        }
+-        0x14 | 0x15 => {
+-            rl_uncomp(cpu, bus);
+-            true
+-        }
+         0x1F => {
+             // MidiKey2Freq(wa, key, fine): sample frequency for a MIDI
+             // key. freq = wa->freq / 2^((180 - key - fine/256) / 12).
+@@ -154,7 +216,7 @@ fn bg_affine_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+         let cy = bus.read16(src + 10) as i16 as f64;
+         let sx = bus.read16(src + 12) as i16 as f64 / 256.0;
+         let sy = bus.read16(src + 14) as i16 as f64 / 256.0;
+-        let theta = bus.read16(src + 16) as f64 / 65536.0 * 2.0 * std::f64::consts::PI;
++        let theta = bus.read16(src + 16) as f64 / 65536.0 * 2.0 * core::f64::consts::PI;
+         src += 20;
+ 
+         let (sin, cos) = theta.sin_cos();
+@@ -184,7 +246,7 @@ fn obj_affine_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+     for _ in 0..cpu.regs[2] {
+         let sx = bus.read16(src) as i16 as f64 / 256.0;
+         let sy = bus.read16(src + 2) as i16 as f64 / 256.0;
+-        let theta = bus.read16(src + 4) as f64 / 65536.0 * 2.0 * std::f64::consts::PI;
++        let theta = bus.read16(src + 4) as f64 / 65536.0 * 2.0 * core::f64::consts::PI;
+         src += 8;
+ 
+         let (sin, cos) = theta.sin_cos();
+@@ -246,28 +308,34 @@ fn bit_unpack<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+ /// Header u32 at src: bits 8-31 = decompressed size. Stream: flag byte
+ /// (MSB first); bit clear = literal byte, bit set = back-reference
+ /// (disp = 12 bits + 1, len = 4 bits + 3).
+-fn lz77_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
++fn lz77_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u64 {
+     let mut src = cpu.regs[0];
+     let dst = cpu.regs[1];
+     let size = (bus.read32(src) >> 8) as usize;
+     src += 4;
+ 
++    let (rom, ram) = (wait(src, false), wait(dst, false));
++    let mut cycles = 20;
+     let mut out: Vec<u8> = Vec::with_capacity(size);
+     while out.len() < size {
+         let flags = bus.read8(src);
+         src += 1;
++        cycles += 14 + rom;
+         for bit in (0..8).rev() {
+             if out.len() >= size {
+                 break;
+             }
++            cycles += 32;
+             if flags & (1 << bit) == 0 {
+                 out.push(bus.read8(src));
+                 src += 1;
++                cycles += rom + ram;
+             } else {
+                 let b0 = bus.read8(src) as usize;
+                 let b1 = bus.read8(src + 1) as usize;
+                 src += 2;
+                 let len = (b0 >> 4) + 3;
++                cycles += 2 * rom + len as u64 * (10 + 2 * ram);
+                 let disp = ((b0 & 0xF) << 8 | b1) + 1;
+                 for _ in 0..len {
+                     if out.len() >= size {
+@@ -284,6 +352,7 @@ fn lz77_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+         }
+     }
+     write_out(bus, dst, &out);
++    cycles
+ }
+ 
+ /// HuffUnComp. Header u32 at src: bits 0-3 = data unit size in bits
+@@ -294,7 +363,7 @@ fn lz77_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+ /// is a leaf, bit 6 = child1 is a leaf; a leaf byte is the data unit.
+ /// Bitstream: u32 words consumed MSB-first (0 = child0, 1 = child1).
+ /// Units pack into output bytes LSB-first.
+-fn huff_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
++fn huff_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u64 {
+     let src = cpu.regs[0];
+     let dst = cpu.regs[1];
+     let header = bus.read32(src);
+@@ -304,6 +373,8 @@ fn huff_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+     let root = src + 5;
+     let mut stream = src + 4 + (tree_size + 1) * 2;
+ 
++    let (rom, ram) = (wait(src, false), wait(dst, false));
++    let mut cycles = 20;
+     let mut word = 0u32;
+     let mut bits_left = 0u32;
+     let mut byte = 0u8;
+@@ -321,6 +392,7 @@ fn huff_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+             let b = word >> 31;
+             word <<= 1;
+             bits_left -= 1;
++            cycles += 12 + rom;
+ 
+             let n = bus.read8(node);
+             let child = (node & !1) + 2 + (n as u32 & 0x3F) * 2 + b;
+@@ -334,27 +406,33 @@ fn huff_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+         shift += unit_bits;
+         if shift >= 8 {
+             out.push(byte);
++            cycles += 8 + ram;
+             byte = 0;
+             shift = 0;
+         }
+     }
+     write_out(bus, dst, &out);
++    cycles
+ }
+ 
+ /// RLUnComp: flag byte bit 7 set = run (len = low 7 + 3, one byte),
+ /// clear = literals (len = low 7 + 1).
+-fn rl_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
++fn rl_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> u64 {
+     let mut src = cpu.regs[0];
+     let dst = cpu.regs[1];
+     let size = (bus.read32(src) >> 8) as usize;
+     src += 4;
+ 
++    let (rom, ram) = (wait(src, false), wait(dst, false));
++    let mut cycles = 20;
+     let mut out: Vec<u8> = Vec::with_capacity(size);
+     while out.len() < size {
+         let flag = bus.read8(src) as usize;
+         src += 1;
++        cycles += 14 + rom;
+         if flag & 0x80 != 0 {
+             let len = (flag & 0x7F) + 3;
++            cycles += rom + len as u64 * (8 + ram);
+             let v = bus.read8(src);
+             src += 1;
+             for _ in 0..len.min(size - out.len()) {
+@@ -362,6 +440,7 @@ fn rl_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+             }
+         } else {
+             let len = (flag & 0x7F) + 1;
++            cycles += len as u64 * (8 + rom + ram);
+             for _ in 0..len.min(size - out.len()) {
+                 out.push(bus.read8(src));
+                 src += 1;
+@@ -369,6 +448,7 @@ fn rl_uncomp<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+         }
+     }
+     write_out(bus, dst, &out);
++    cycles
+ }
+ 
+ /// Write decompressed output as halfwords (works for both the WRAM and
+@@ -404,7 +484,7 @@ fn div(cpu: &mut Cpu, number: i32, denom: i32) {
+ }
+ 
+ /// CpuSet: r0=src, r1=dst, r2 = count[0:20] | fill[24] | word[26].
+-fn cpu_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> bool {
++fn cpu_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+     let src = cpu.regs[0];
+     let dst = cpu.regs[1];
+     let control = cpu.regs[2];
+@@ -437,11 +517,10 @@ fn cpu_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> bool {
+             bus.write16(dst + i * 2, v);
+         }
+     }
+-    true
+ }
+ 
+ /// CpuFastSet: word transfers in chunks of 8; count rounded up to 8.
+-fn cpu_fast_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> bool {
++fn cpu_fast_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) {
+     let src = cpu.regs[0] & !3;
+     let dst = cpu.regs[1] & !3;
+     let control = cpu.regs[2];
+@@ -457,7 +536,6 @@ fn cpu_fast_set<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> bool {
+         };
+         bus.write32(dst + i * 4, v);
+     }
+-    true
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/gba-core/src/hostclock.rs b/crates/gba-core/src/hostclock.rs
+index f1b70e9..d230a44 100644
+--- a/crates/gba-core/src/hostclock.rs
++++ b/crates/gba-core/src/hostclock.rs
+@@ -18,6 +18,9 @@
+ //! math and round-trip exactly; no timezone logic rides on them, because
+ //! `now_local()` has already applied the zone.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ /// Broken-down local civil time. `dow` is 0=Sunday..6=Saturday (matching
+ /// both `tm_wday` and Win32 `wDayOfWeek`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -48,8 +51,8 @@ pub fn now_local() -> Civil {
+     // SAFETY: `time` takes a nullable out-pointer; `localtime_r` fills a
+     // caller-owned `tm` and is thread-safe (unlike `localtime`).
+     unsafe {
+-        let t: libc::time_t = libc::time(std::ptr::null_mut());
+-        let mut tm: libc::tm = std::mem::zeroed();
++        let t: libc::time_t = libc::time(core::ptr::null_mut());
++        let mut tm: libc::tm = core::mem::zeroed();
+         if libc::localtime_r(&t, &mut tm).is_null() {
+             return FALLBACK;
+         }
+@@ -70,7 +73,7 @@ pub fn now_local() -> Civil {
+     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+     // SAFETY: `GetLocalTime` fills a caller-owned SYSTEMTIME; cannot fail.
+     unsafe {
+-        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
++        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = core::mem::zeroed();
+         GetLocalTime(&mut st);
+         Civil {
+             year: st.wYear as i32,
+diff --git a/crates/gba-core/src/lib.rs b/crates/gba-core/src/lib.rs
+index e0cb462..532b2ac 100644
+--- a/crates/gba-core/src/lib.rs
++++ b/crates/gba-core/src/lib.rs
+@@ -9,6 +9,13 @@
+ //! Correctness over speed: this is the reference implementation. The
+ //! recompiler's output is what has to be fast.
+ 
++#![cfg_attr(not(feature = "std"), no_std)]
++
++extern crate alloc;
++
++#[macro_use]
++pub mod compat;
++
+ pub mod apu;
+ pub mod backup;
+ pub mod bus;
+@@ -26,6 +33,8 @@ pub mod ppu;
+ pub mod rdrv;
+ pub mod rtc;
+ pub mod shadow;
++pub mod state;
++pub mod vcap;
+ 
+ pub use bus::Bus;
+ pub use cpu::{Cpu, Mode};
+diff --git a/crates/gba-core/src/machine.rs b/crates/gba-core/src/machine.rs
+index f08e8fc..9248761 100644
+--- a/crates/gba-core/src/machine.rs
++++ b/crates/gba-core/src/machine.rs
+@@ -9,6 +9,9 @@
+ //! with `IRQ_RETURN_ADDR` standing in for the stub: fetching from it in IRQ
+ //! mode triggers the HLE epilogue.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use armv4t::{Cond, Instr, Op};
+ 
+ use crate::bus::Bus;
+@@ -62,8 +65,9 @@ impl Machine {
+     pub fn step(&mut self) -> StepEvent {
+         // Wake from Halt when any enabled interrupt is latched (IME ignored).
+         if self.bus.halted {
+-            if self.bus.irq_line() {
++            if self.bus.wakes() {
+                 self.bus.halted = false;
++                self.bus.stopped = false;
+             } else {
+                 self.bus.skip_to_next_event();
+                 return StepEvent::Idle;
+@@ -126,8 +130,11 @@ impl Machine {
+     /// does and let the BIOS dispatcher at 0x18 run as guest code.
+     fn enter_irq_real(&mut self) {
+         {
++            #[cfg(feature = "std")]
+             static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-            if *TRACE.get_or_init(|| std::env::var_os("RECOMP_TRACE_IOW").is_some()) {
++            #[cfg(not(feature = "std"))]
++            let TRACE = crate::compat::NoTrace;
++            if *TRACE.get_or_init(|| crate::compat::env_flag("RECOMP_TRACE_IOW")) {
+                 eprintln!(
+                     "IRQDISPATCH f={} line={} if={:04x} (real bios)",
+                     self.bus.frames,
+@@ -160,8 +167,11 @@ impl Machine {
+     fn dispatch_irq(&mut self) {
+         // Diagnostic (RECOMP_TRACE_IOW): IRQ dispatch timing vs raise.
+         {
++            #[cfg(feature = "std")]
+             static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-            if *TRACE.get_or_init(|| std::env::var_os("RECOMP_TRACE_IOW").is_some()) {
++            #[cfg(not(feature = "std"))]
++            let TRACE = crate::compat::NoTrace;
++            if *TRACE.get_or_init(|| crate::compat::env_flag("RECOMP_TRACE_IOW")) {
+                 eprintln!(
+                     "IRQDISPATCH f={} line={} if={:04x}",
+                     self.bus.frames,
+diff --git a/crates/gba-core/src/mem.rs b/crates/gba-core/src/mem.rs
+index d0f9e23..6856063 100644
+--- a/crates/gba-core/src/mem.rs
++++ b/crates/gba-core/src/mem.rs
+@@ -21,6 +21,9 @@
+ //! and the four DMA channels. The `Machine` wrapper drives `tick()` and
+ //! handles CPU-side interrupt entry.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::backup::{self, BackupKind, Eeprom, Flash};
+ use crate::bus::Bus;
+ 
+@@ -131,6 +134,8 @@ pub struct MemMap {
+     pub reg_if: u16,
+     pub ime: bool,
+     pub halted: bool,
++    /// Halted by Stop (sleep mode): screen and sound are off.
++    pub stopped: bool,
+     /// HLE IntrWait state: mask being waited on at 0x03007FF8.
+     /// True between an IntrWait arming (discard done) and its completion.
+     pub intr_wait_armed: bool,
+@@ -191,7 +196,7 @@ pub struct MemMap {
+     pub rtc: Option<crate::rtc::Rtc>,
+     /// Direct Sound FIFOs A/B: byte queues fed by writes/DMA at
+     /// 0x040000A0/A4, drained one sample per attached-timer overflow.
+-    fifo: [std::collections::VecDeque<i8>; 2],
++    fifo: [alloc::collections::VecDeque<i8>; 2],
+     /// Most recent sample popped from each FIFO (the DAC output level).
+     pub fifo_sample: [i8; 2],
+     /// Mixed stereo output (interleaved L, R) collected at
+@@ -226,6 +231,27 @@ pub struct MemMap {
+     audio_cursor: u64,
+     apu: crate::apu::Apu,
+     next_event: u64,
++    /// Earliest clock value at which `tick` has work to do (an event or an
++    /// audio grid sample). Generated code may advance `clock` directly while
++    /// it stays below this.
++    pub deadline: u64,
++    /// The BIOS call that events interrupted, and the cycles it still takes.
++    /// Not part of a save state: a call resumed without them starts again,
++    /// which gives the same memory.
++    bios_call: (u32, u32),
++    bios_left: u64,
++    /// Rasterize lines on the CPU (`soft-ppu` builds only).
++    pub soft_render: bool,
++    /// Per-line video state for a GPU renderer (off unless enabled).
++    pub vcap: crate::vcap::VideoCapture,
++    /// Cartridge rumble motor (GPIO bit 3 on carts without a clock chip):
++    /// current level, the clock it was last set at, and the cycles it has
++    /// been on since the frontend last drained the counter.
++    pub rumble_on: bool,
++    rumble_since: u64,
++    rumble_cycles: u64,
++    /// Bumped on every backup-RAM write, so a frontend knows when to save.
++    pub sram_writes: u64,
+ }
+ 
+ /// 65536 Hz on the 16.78 MHz master clock — the PWM grid most games
+@@ -270,6 +296,7 @@ impl MemMap {
+             intr_wait_armed: false,
+             keys: 0x3FF,
+             keypad_prev: false,
++            stopped: false,
+             wave_shadow: [0; 16],
+             timers: [Timer::default(); 4],
+             dma: [Dma::default(); 4],
+@@ -289,8 +316,8 @@ impl MemMap {
+             eeprom,
+             rtc,
+             fifo: [
+-                std::collections::VecDeque::new(),
+-                std::collections::VecDeque::new(),
++                alloc::collections::VecDeque::new(),
++                alloc::collections::VecDeque::new(),
+             ],
+             fifo_sample: [0; 2],
+             audio_buf: Vec::new(),
+@@ -307,6 +334,15 @@ impl MemMap {
+             audio_cursor: 0,
+             apu: crate::apu::Apu::default(),
+             next_event: HBLANK_FLAG_CYCLE,
++            deadline: 0,
++            bios_call: (0, 0),
++            bios_left: 0,
++            soft_render: true,
++            vcap: crate::vcap::VideoCapture::default(),
++            rumble_on: false,
++            rumble_since: 0,
++            rumble_cycles: 0,
++            sram_writes: 0,
+         }
+     }
+ 
+@@ -377,6 +413,16 @@ impl MemMap {
+         self.reg_ie & self.reg_if != 0
+     }
+ 
++    /// True when a halted CPU resumes.
++    pub fn wakes(&self) -> bool {
++        let mask = if self.stopped {
++            irq::KEYPAD | 0x0080 | 0x2000
++        } else {
++            0xFFFF
++        };
++        self.reg_ie & self.reg_if & mask != 0
++    }
++
+     /// True when the CPU should take the IRQ exception.
+     pub fn irq_pending(&self) -> bool {
+         self.ime && self.irq_line()
+@@ -393,6 +439,28 @@ impl MemMap {
+             self.process_events();
+         }
+         self.pump_audio(self.clock);
++        self.deadline = self.next_event.min(self.audio_cursor);
++    }
++
++    /// Rumble motor duty since the last call, 0.0..=1.0 of `window` cycles.
++    pub fn take_rumble(&mut self, window: u64) -> f32 {
++        if self.rumble_on {
++            self.rumble_cycles += self.clock - self.rumble_since;
++            self.rumble_since = self.clock;
++        }
++        let on = core::mem::take(&mut self.rumble_cycles);
++        (on as f32 / window.max(1) as f32).min(1.0)
++    }
++
++    fn set_rumble(&mut self, on: bool) {
++        if on == self.rumble_on {
++            return;
++        }
++        if self.rumble_on {
++            self.rumble_cycles += self.clock - self.rumble_since;
++        }
++        self.rumble_since = self.clock;
++        self.rumble_on = on;
+     }
+ 
+     /// Generate audio samples on the 65536 Hz grid up to `until` (capped
+@@ -401,6 +469,9 @@ impl MemMap {
+     /// gap collapse into one held ledge (an audible thump per gap).
+     fn pump_audio(&mut self, until: u64) {
+         let until = until.min(self.clock);
++        if self.audio_cursor > until {
++            return;
++        }
+         // The shadow mixers render on the same grid; hoisted out of
+         // `self` so they can read guest memory while we mutate the taps.
+         let mut mp2k = self.mp2k.take();
+@@ -441,6 +512,7 @@ impl MemMap {
+             // Rail: ±0x200 hardware units; our scale is 32 per unit.
+             let l = l.clamp(-16384, 16383) as i16;
+             let r = r.clamp(-16384, 16383) as i16;
++            let (l, r) = if self.stopped { (0, 0) } else { (l, r) };
+             if self.audio_buf.len() < 0x2_0000 {
+                 self.audio_buf.push(l);
+                 self.audio_buf.push(r);
+@@ -592,6 +664,7 @@ impl MemMap {
+             }
+         }
+         self.next_event = next;
++        self.deadline = next.min(self.audio_cursor);
+     }
+ 
+     fn process_video_event(&mut self) {
+@@ -599,7 +672,17 @@ impl MemMap {
+             VPhase::Hblank => {
+                 let line = self.scanline();
+                 if line < VISIBLE_SCANLINES {
+-                    crate::ppu::render_scanline(self, line as usize);
++                    if self.vcap.enabled {
++                        crate::vcap::capture_scanline(self, line as usize);
++                    }
++                    #[cfg(feature = "soft-ppu")]
++                    if self.soft_render {
++                        crate::ppu::render_scanline(self, line as usize);
++                    } else {
++                        crate::ppu::step_affine(self, line as usize);
++                    }
++                    #[cfg(not(feature = "soft-ppu"))]
++                    crate::ppu::step_affine(self, line as usize);
+                     self.trigger_dma(2); // HBlank timing (visible lines only)
+                 }
+                 if self.io[(DISPSTAT & 0x3FF) as usize] & 0x10 != 0 {
+@@ -749,7 +832,7 @@ impl MemMap {
+                 Some(s) => self.fifo_sample[f] = s,
+                 None => {
+                     self.fifo_underruns[f] += 1;
+-                    if std::env::var_os("RECOMP_TRACE_SDMA").is_some()
++                    if crate::compat::env_flag("RECOMP_TRACE_SDMA")
+                         && f == 0
+                         && self.fifo_underruns[0] % 200 == 1
+                     {
+@@ -777,7 +860,7 @@ impl MemMap {
+                         && self.dma[ch].cur_dst & !3 == fifo_addr
+                     {
+                         self.fifo_refills[f] += 1;
+-                        if std::env::var_os("RECOMP_TRACE_SDMA").is_some()
++                        if crate::compat::env_flag("RECOMP_TRACE_SDMA")
+                             && self.fifo_refills[f] % 64 == 1
+                         {
+                             eprintln!(
+@@ -920,8 +1003,11 @@ impl MemMap {
+         // Diagnostic (RECOMP_TRACE_IOW): scroll/blend register write
+         // timing, for scanline-effect divergence between dispatch paths.
+         {
++            #[cfg(feature = "std")]
+             static TRACE_IOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-            if *TRACE_IOW.get_or_init(|| std::env::var_os("RECOMP_TRACE_IOW").is_some())
++            #[cfg(not(feature = "std"))]
++            let TRACE_IOW = crate::compat::NoTrace;
++            if *TRACE_IOW.get_or_init(|| crate::compat::env_flag("RECOMP_TRACE_IOW"))
+                 && (off < 2
+                     || (0x10..0x20).contains(&off)
+                     || (0x40..0x4C).contains(&off)
+@@ -990,7 +1076,7 @@ impl MemMap {
+                 // window-visible bank trade places.
+                 if x == 0x0400_0070 && (self.io[0x70] ^ value) & 0x40 != 0 {
+                     for i in 0..16 {
+-                        std::mem::swap(&mut self.wave_shadow[i], &mut self.io[0x90 + i]);
++                        core::mem::swap(&mut self.wave_shadow[i], &mut self.io[0x90 + i]);
+                     }
+                 }
+                 self.io[off as usize] = value;
+@@ -1205,6 +1291,7 @@ impl Bus for MemMap {
+                 let base = (addr & 0x3FE) as usize;
+                 self.palette[base] = value;
+                 self.palette[base + 1] = value;
++                self.vcap.dirty_pal = true;
+             }
+             0x06 => {
+                 // Byte writes: duplicated in BG VRAM, ignored in OBJ VRAM.
+@@ -1212,6 +1299,7 @@ impl Bus for MemMap {
+                 if idx < 0x1_0000 {
+                     self.vram[idx] = value;
+                     self.vram[idx + 1] = value;
++                    self.vcap.mark_vram(idx);
+                 }
+             }
+             0x07 => {} // byte writes to OAM are ignored
+@@ -1220,13 +1308,19 @@ impl Bus for MemMap {
+                 // wider writes decompose to these byte writes.
+                 if self.is_gpio(addr) {
+                     self.rtc.as_mut().unwrap().write(addr & 0x01FF_FFFF, value);
++                } else if self.rtc.is_none() && addr & 0x01FF_FFFF == 0xC4 {
++                    // Rumble cartridges drive the motor from GPIO bit 3.
++                    self.set_rumble(value & 8 != 0);
+                 } else if addr >> 24 == 0x0D && self.is_eeprom_addr(addr) && addr & 1 == 0 {
+                     self.eeprom.as_mut().unwrap().write_bit(value as u16);
+                 }
+             }
+             0x0E | 0x0F => match &mut self.flash {
+                 Some(flash) => flash.write(addr, value),
+-                None => self.sram[(addr & 0xFFFF) as usize] = value,
++                None => {
++                    self.sram[(addr & 0xFFFF) as usize] = value;
++                    self.sram_writes += 1;
++                }
+             },
+             _ => {}
+         }
+@@ -1398,14 +1492,17 @@ impl Bus for MemMap {
+             0x05 => {
+                 let base = (addr & 0x3FE) as usize;
+                 self.palette[base..base + 2].copy_from_slice(&value.to_le_bytes());
++                self.vcap.dirty_pal = true;
+             }
+             0x06 => {
+                 let idx = Self::vram_index(addr & !1);
+                 self.vram[idx..idx + 2].copy_from_slice(&value.to_le_bytes());
++                self.vcap.mark_vram(idx);
+             }
+             0x07 => {
+                 let base = (addr & 0x3FE) as usize;
+                 self.oam[base..base + 2].copy_from_slice(&value.to_le_bytes());
++                self.vcap.dirty_oam = true;
+             }
+             _ => {
+                 self.write8(addr, value as u8);
+@@ -1436,6 +1533,7 @@ impl Bus for MemMap {
+                 let off = (a & 0x3FE) as usize;
+                 if ((a.wrapping_add(2)) & 0x3FE) as usize == off + 2 {
+                     self.palette[off..off + 4].copy_from_slice(&value.to_le_bytes());
++                    self.vcap.dirty_pal = true;
+                     return;
+                 }
+             }
+@@ -1443,6 +1541,8 @@ impl Bus for MemMap {
+                 let i0 = Self::vram_index(a);
+                 if Self::vram_index(a.wrapping_add(2)) == i0 + 2 {
+                     self.vram[i0..i0 + 4].copy_from_slice(&value.to_le_bytes());
++                    self.vcap.mark_vram(i0);
++                    self.vcap.mark_vram(i0 + 2);
+                     return;
+                 }
+             }
+@@ -1450,6 +1550,7 @@ impl Bus for MemMap {
+                 let off = (a & 0x3FE) as usize;
+                 if ((a.wrapping_add(2)) & 0x3FE) as usize == off + 2 {
+                     self.oam[off..off + 4].copy_from_slice(&value.to_le_bytes());
++                    self.vcap.dirty_oam = true;
+                     return;
+                 }
+             }
+@@ -1463,6 +1564,11 @@ impl Bus for MemMap {
+         self.halted = true;
+     }
+ 
++    fn hle_stop(&mut self) {
++        self.halted = true;
++        self.stopped = true;
++    }
++
+     fn hle_intr_wait(&mut self, discard: bool, mask: u16) -> bool {
+         // First execution: optionally discard stale flags, arm the wait.
+         if !self.intr_wait_armed {
+@@ -1476,8 +1582,11 @@ impl Bus for MemMap {
+         if flags & mask != 0 {
+             // Diagnostic (RECOMP_TRACE_IOW): IntrWait satisfaction timing.
+             {
+-                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-                if *TRACE.get_or_init(|| std::env::var_os("RECOMP_TRACE_IOW").is_some()) {
++                #[cfg(feature = "std")]
++            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++            #[cfg(not(feature = "std"))]
++            let TRACE = crate::compat::NoTrace;
++                if *TRACE.get_or_init(|| crate::compat::env_flag("RECOMP_TRACE_IOW")) {
+                     eprintln!(
+                         "INTRWAIT-OK f={} line={} mask={mask:04x} flags={flags:04x}",
+                         self.frames,
+@@ -1496,6 +1605,32 @@ impl Bus for MemMap {
+         false
+     }
+ 
++    fn hle_unspent(&mut self, at: (u32, u32)) -> u64 {
++        if self.bios_call == at {
++            self.bios_left
++        } else {
++            0
++        }
++    }
++
++    fn hle_spend(&mut self, at: (u32, u32), cycles: u64) -> bool {
++        // A call made by an interrupt handler while another one waits is
++        // spent whole; the one that waits stays as it is.
++        let nested = self.bios_left != 0 && self.bios_call != at;
++        let room = self.next_event.saturating_sub(self.clock);
++        if nested || cycles <= room {
++            self.clock += cycles;
++            if !nested {
++                self.bios_left = 0;
++            }
++            return true;
++        }
++        self.clock += room;
++        self.bios_call = at;
++        self.bios_left = cycles - room;
++        false
++    }
++
+     fn note_unhandled_swi(&mut self, num: u32) -> bool {
+         // No BIOS image loaded: record it for triage and treat the call
+         // as a no-op rather than vectoring into zeroed memory.
+@@ -1531,6 +1666,45 @@ impl Bus for MemMap {
+     }
+ }
+ 
++crate::sync_fields!(Timer { reload, control, count, last_sync });
++crate::sync_fields!(Dma { src, dst, count, control, cur_src, cur_dst });
++
++impl crate::state::Sync for VPhase {
++    fn sync(&mut self, s: &mut crate::state::Stream) {
++        let mut end = *self == VPhase::LineEnd;
++        end.sync(s);
++        *self = if end { VPhase::LineEnd } else { VPhase::Hblank };
++    }
++}
++
++impl crate::state::Sync for MemMap {
++    fn sync(&mut self, s: &mut crate::state::Stream) {
++        // In place: generated code holds pointers to these.
++        for m in [
++            &mut self.ewram,
++            &mut self.iwram,
++            &mut self.io,
++            &mut self.palette,
++            &mut self.vram,
++            &mut self.oam,
++        ] {
++            s.bytes(m);
++        }
++        macro_rules! each {
++            ($($f:ident),* $(,)?) => { $( crate::state::Sync::sync(&mut self.$f, s); )* };
++        }
++        each!(
++            clock, reg_ie, reg_if, ime, halted, stopped, intr_wait_armed, keys, keypad_prev, wave_shadow,
++            timers, dma, vline_start, vphase, frame_ready, frames, aff_ref, aff_dirty, bios_open,
++            fifo, fifo_sample, audio_cursor, apu, next_event, deadline, rumble_on, rumble_since,
++            rumble_cycles,
++        );
++        if matches!(s, crate::state::Stream::Read(_)) {
++            self.bios_left = 0;
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/gba-core/src/mp2k.rs b/crates/gba-core/src/mp2k.rs
+index 9aa002d..78d1716 100644
+--- a/crates/gba-core/src/mp2k.rs
++++ b/crates/gba-core/src/mp2k.rs
+@@ -16,6 +16,9 @@
+ //! and mix-rate ceiling. Divergence from the canon stream is detected
+ //! differentially and reverts loudly (DEGRADED), never silently.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ /// CRC32 (IEEE 802.3, reflected, init/xorout 0xFFFFFFFF) — the variant
+ /// the signature constant below was computed with. Reference form; the
+ /// scanner uses the table-driven equivalent.
+@@ -386,7 +389,7 @@ impl Mp2kHle {
+         self.mix_step = RENDER_HZ / pcm_freq as f64;
+         self.engaged = true;
+         // Diagnostic: raw per-channel bytes, whole array.
+-        if std::env::var_os("RECOMP_MP2K_TRACE").is_some() && self.hooks % 30 == 0 {
++        if crate::compat::env_flag("RECOMP_MP2K_TRACE") && self.hooks % 30 == 0 {
+             let mut line = format!(
+                 "mp2k map hook={} mv={master_vol} maxch={max_chans} rev={} freq={pcm_freq}:",
+                 self.hooks, self.reverb
+@@ -459,7 +462,7 @@ impl Mp2kHle {
+                     env_now = 0;
+                 } else {
+                     // Diagnostic: note-on field values.
+-                    if std::env::var_os("RECOMP_MP2K_TRACE").is_some() {
++                    if crate::compat::env_flag("RECOMP_MP2K_TRACE") {
+                         eprintln!(
+                             "mp2k note-on hook={} ch={ch} count={count} freq={freq} wav={wav:08x}",
+                             self.hooks
+@@ -559,7 +562,7 @@ impl Mp2kHle {
+             v.g1 = gains(env_next);
+             // Diagnostic (RECOMP_MP2K_TRACE): mirror vs the guest
+             // mixer's own envelopeVolumeR/L from last tick.
+-            if std::env::var_os("RECOMP_MP2K_TRACE").is_some() && self.hooks < 400 {
++            if crate::compat::env_flag("RECOMP_MP2K_TRACE") && self.hooks < 400 {
+                 let v_now = (env_now * (master_vol + 1)) >> 4;
+                 eprintln!(
+                     "mp2k trace hook={} ch={ch} status={status:02x} type={ctype:02x} \
+diff --git a/crates/gba-core/src/ppu.rs b/crates/gba-core/src/ppu.rs
+index 1a68ebe..6db4efa 100644
+--- a/crates/gba-core/src/ppu.rs
++++ b/crates/gba-core/src/ppu.rs
+@@ -15,6 +15,9 @@
+ //! Mosaic is not yet implemented. Mid-scanline raster effects are out of
+ //! scope by design (scanline granularity; see docs/architecture.md §6).
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::mem::{MemMap, VISIBLE_WIDTH};
+ 
+ const TRANSPARENT: u16 = 0xFFFF;
+@@ -43,17 +46,8 @@ fn pal16(mem: &MemMap, index: usize) -> u16 {
+     u16::from_le_bytes([mem.palette[index * 2], mem.palette[index * 2 + 1]]) & 0x7FFF
+ }
+ 
+-pub fn render_scanline(mem: &mut MemMap, line: usize) {
+-    let dispcnt = io16(mem, 0x00);
+-
+-    if dispcnt & 0x80 != 0 {
+-        // Forced blank: white.
+-        let row = &mut mem.framebuffer[line * VISIBLE_WIDTH..(line + 1) * VISIBLE_WIDTH];
+-        row.fill(0x7FFF);
+-        return;
+-    }
+-
+-    // Latch / step the affine reference accumulators.
++/// Latch the affine reference accumulators a line starts from.
++pub(crate) fn latch_affine(mem: &mut MemMap, line: usize) {
+     if line == 0 || mem.aff_dirty[0] {
+         mem.aff_ref[0] = sign_extend28(read_io32(mem, 0x28));
+         mem.aff_ref[1] = sign_extend28(read_io32(mem, 0x2C));
+@@ -64,6 +58,37 @@ pub fn render_scanline(mem: &mut MemMap, line: usize) {
+         mem.aff_ref[3] = sign_extend28(read_io32(mem, 0x3C));
+         mem.aff_dirty[1] = false;
+     }
++}
++
++/// Step the affine accumulators to the next line (PB/PD).
++fn advance_affine(mem: &mut MemMap) {
++    mem.aff_ref[0] = mem.aff_ref[0].wrapping_add(io16(mem, 0x22) as i16 as i32);
++    mem.aff_ref[1] = mem.aff_ref[1].wrapping_add(io16(mem, 0x26) as i16 as i32);
++    mem.aff_ref[2] = mem.aff_ref[2].wrapping_add(io16(mem, 0x32) as i16 as i32);
++    mem.aff_ref[3] = mem.aff_ref[3].wrapping_add(io16(mem, 0x36) as i16 as i32);
++}
++
++/// What a line does to the machine when nothing is rasterized on the CPU:
++/// the accumulator latch and step, exactly as `render_scanline` does them.
++pub fn step_affine(mem: &mut MemMap, line: usize) {
++    if io16(mem, 0x00) & 0x80 != 0 {
++        return;
++    }
++    latch_affine(mem, line);
++    advance_affine(mem);
++}
++
++pub fn render_scanline(mem: &mut MemMap, line: usize) {
++    let dispcnt = io16(mem, 0x00);
++
++    if dispcnt & 0x80 != 0 {
++        // Forced blank: white.
++        let row = &mut mem.framebuffer[line * VISIBLE_WIDTH..(line + 1) * VISIBLE_WIDTH];
++        row.fill(0x7FFF);
++        return;
++    }
++
++    latch_affine(mem, line);
+ 
+     let mode = dispcnt & 7;
+     let mut bg_lines = [[TRANSPARENT; VISIBLE_WIDTH]; 4];
+@@ -115,11 +140,7 @@ pub fn render_scanline(mem: &mut MemMap, line: usize) {
+         line_has_semi = render_sprites(mem, dispcnt, line, &mut obj_line, &mut obj_window);
+     }
+ 
+-    // Step affine accumulators for the next line (PB/PD).
+-    mem.aff_ref[0] = mem.aff_ref[0].wrapping_add(io16(mem, 0x22) as i16 as i32);
+-    mem.aff_ref[1] = mem.aff_ref[1].wrapping_add(io16(mem, 0x26) as i16 as i32);
+-    mem.aff_ref[2] = mem.aff_ref[2].wrapping_add(io16(mem, 0x32) as i16 as i32);
+-    mem.aff_ref[3] = mem.aff_ref[3].wrapping_add(io16(mem, 0x36) as i16 as i32);
++    advance_affine(mem);
+ 
+     compose(
+         mem,
+@@ -368,21 +389,21 @@ fn render_sprites(
+         let double = affine && a0 & 0x200 != 0;
+         let (bw, bh) = if double { (w * 2, h * 2) } else { (w, h) };
+ 
+-        let mut y = (a0 & 0xFF) as i32;
+-        if y >= 160 {
+-            y -= 256;
+-        }
++        // Rows count modulo 256: a tall sprite low on the screen shows its end at the top.
++        let ly = (line - (a0 & 0xFF) as i32) & 0xFF;
+         let mut x = (a1 & 0x1FF) as i32;
+         if x >= 240 {
+             x -= 512;
+         }
+-        if line < y || line >= y + bh {
++        if ly >= bh {
+             continue;
+         }
+ 
+         let mode = (a0 >> 10) & 3;
+         let eight_bpp = a0 & 0x2000 != 0;
+-        let tile_base = (a2 & 0x3FF) as usize;
++        // Tiles are numbered in units of 32 bytes for both depths; only the 2D
++        // layout ignores the lowest bit at 8 bits per pixel.
++        let tile_base = (a2 & if eight_bpp && !one_dim { 0x3FE } else { 0x3FF }) as usize;
+         let priority = ((a2 >> 10) & 3) as u8;
+         let palette = ((a2 >> 12) & 0xF) as usize;
+ 
+@@ -403,7 +424,6 @@ fn render_sprites(
+             32
+         };
+ 
+-        let ly = line - y;
+         for bx in 0..bw {
+             let sx = x + bx;
+             if !(0..VISIBLE_WIDTH as i32).contains(&sx) {
+@@ -438,20 +458,26 @@ fn render_sprites(
+             let (tu, pu) = (u / 8, u % 8);
+             let (tv, pv) = (v / 8, v % 8);
+             let tile_step = if eight_bpp { 2 } else { 1 };
+-            let tile = tile_base + tv as usize * row_tiles as usize + tu as usize * tile_step;
++            // The 2D layout is a sheet of 32 by 32: rows and columns wrap on their own.
++            let below = tile_base + tv as usize * row_tiles as usize;
++            let tile = if one_dim {
++                (below + tu as usize * tile_step) & 0x3FF
++            } else {
++                below & 0x3E0 | (tile_base + tu as usize * tile_step) & 0x1F
++            };
+             // In bitmap modes the first 512 tiles overlap the bitmap.
+             if bitmap_mode && tile < 512 {
+                 continue;
+             }
++            // Past the end of sprite memory it starts again.
+             let addr = 0x1_0000
+-                + if eight_bpp {
+-                    (tile / 2) * 64 + pv as usize * 8 + pu as usize
+-                } else {
+-                    tile * 32 + pv as usize * 4 + pu as usize / 2
+-                };
+-            if addr >= 0x1_8000 {
+-                continue;
+-            }
++                + ((tile * 32
++                    + if eight_bpp {
++                        pv as usize * 8 + pu as usize
++                    } else {
++                        pv as usize * 4 + pu as usize / 2
++                    })
++                    & 0x7FFF);
+             let color_idx = if eight_bpp {
+                 mem.vram[addr] as usize
+             } else {
+diff --git a/crates/gba-core/src/rdrv.rs b/crates/gba-core/src/rdrv.rs
+index ad5774b..5a3f17a 100644
+--- a/crates/gba-core/src/rdrv.rs
++++ b/crates/gba-core/src/rdrv.rs
+@@ -23,6 +23,9 @@
+ //! 8-voice mix budget and revision-specific voice-stealing come along
+ //! for free. The guest owns all struct updates — the shadow only reads.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::mp2k::MemView;
+ use crate::shadow::Verifier;
+ 
+@@ -232,7 +235,7 @@ impl RdrvHle {
+             replay_w: 0,
+             replay_r: 0,
+             replaying: false,
+-            dbg_disc: std::env::var_os("RECOMP_RDRV_DISC").is_some(),
++            dbg_disc: crate::compat::env_flag("RECOMP_RDRV_DISC"),
+             dbg_prev_out: 0.0,
+             dbg_new_window: false,
+             dbg: [(0, 0.0); 4],
+@@ -294,7 +297,7 @@ impl RdrvHle {
+             self.lay = lay;
+             self.engaged = true;
+             self.hook_seen = false;
+-            if std::env::var_os("RECOMP_RDRV_TRACE").is_some() {
++            if crate::compat::env_flag("RECOMP_RDRV_TRACE") {
+                 eprintln!("rdrv: re-engage hooks={}", self.hooks);
+             }
+         }
+@@ -575,6 +578,9 @@ impl RdrvHle {
+ 
+         // Diagnostic (RECOMP_RDRV_TRACE): per-tick mixer snapshot.
+         // Value "lo-hi" selects a hook range; any other value = first 600.
++        #[cfg(not(feature = "std"))]
++        let trace_tick = false;
++        #[cfg(feature = "std")]
+         let trace_tick = match std::env::var("RECOMP_RDRV_TRACE") {
+             Ok(v) => {
+                 if let Some((lo, hi)) = v.split_once('-') {
+@@ -695,7 +701,7 @@ impl RdrvHle {
+                 if v.grid_step.is_nan() {
+                     v.grid_step = v.step / self.mix_step;
+                 }
+-                if std::env::var_os("RECOMP_RDRV_TRACE").is_some() && self.hooks < 600 && v.on {
++                if crate::compat::env_flag("RECOMP_RDRV_TRACE") && self.hooks < 600 && v.on {
+                     eprintln!(
+                         "  step v@{:08x} raw={step:#010x} step={:.4} grid_step={:.5} key_is_fx={}",
+                         v.addr,
+@@ -791,7 +797,7 @@ impl RdrvHle {
+                     {
+                         Some(lay) => self.lay = lay,
+                         None => {
+-                            if std::env::var_os("RECOMP_RDRV_TRACE").is_some() {
++                            if crate::compat::env_flag("RECOMP_RDRV_TRACE") {
+                                 eprintln!(
+                                     "rdrv: blob gone at cursor={} hooks={} — disengage",
+                                     audio_cursor / crate::mem::AUDIO_SAMPLE_CYCLES,
+diff --git a/crates/gba-core/src/rtc.rs b/crates/gba-core/src/rtc.rs
+index 707030c..0a16421 100644
+--- a/crates/gba-core/src/rtc.rs
++++ b/crates/gba-core/src/rtc.rs
+@@ -32,6 +32,9 @@
+ //! signature left in the ROM, so cartridges without the chip are untouched
+ //! (their 0xC4 region holds ordinary ROM code).
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ use crate::hostclock::{self, Civil};
+ 
+ /// Seiko RTC library signature ("Seiko Instruments Inc. RTC, V###") embedded
+@@ -41,7 +44,7 @@ const SIGNATURE: &[u8] = b"SIIRTC_V";
+ /// True if the ROM links the Seiko RTC library — i.e. has the clock chip.
+ /// `RECOMP_RTC_OFF` forces this off (escape hatch / A-B diagnostics).
+ pub fn detect(rom: &[u8]) -> bool {
+-    if std::env::var_os("RECOMP_RTC_OFF").is_some() {
++    if crate::compat::env_flag("RECOMP_RTC_OFF") {
+         return false;
+     }
+     rom.windows(SIGNATURE.len()).any(|w| w == SIGNATURE)
+@@ -118,10 +121,13 @@ impl Rtc {
+             // "set the time" prompt. 24-hour mode left for the game to set.
+             control: 0,
+             offset: 0,
++            #[cfg(feature = "std")]
+             fixed: std::env::var("RECOMP_RTC_EPOCH")
+                 .ok()
+                 .and_then(|s| s.trim().parse().ok()),
+-            trace: std::env::var_os("RECOMP_TRACE_RTC").is_some(),
++            #[cfg(not(feature = "std"))]
++            fixed: None,
++            trace: crate::compat::env_flag("RECOMP_TRACE_RTC"),
+         }
+     }
+ 
+diff --git a/crates/gba-core/src/shadow.rs b/crates/gba-core/src/shadow.rs
+index 5fde84a..e8662df 100644
+--- a/crates/gba-core/src/shadow.rs
++++ b/crates/gba-core/src/shadow.rs
+@@ -5,6 +5,9 @@
+ //! canon-domain check copy; this module decides whether the stream is
+ //! proven enough to substitute, and how to react when it stops being.
+ 
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
+ /// Differential self-check: shadow mix vs the canon FIFO DAC stream
+ /// (which keeps running underneath). Raw-sample correlation is the
+ /// wrong tool — the canon stream is an 8-bit ZOH staircase whose
+diff --git a/crates/gba-core/src/state.rs b/crates/gba-core/src/state.rs
+new file mode 100644
+index 0000000..f7b2590
+--- /dev/null
++++ b/crates/gba-core/src/state.rs
+@@ -0,0 +1,160 @@
++//! Save states: the complete machine between two frames, except the ROM, the
++//! cartridge's battery memory (a state must not roll the player's save file
++//! back) and what each frame rebuilds from scratch (picture, video capture).
++//!
++//! One `sync` per type both writes and reads, so the two cannot drift apart.
++
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++use crate::machine::Machine;
++
++pub const VERSION: u32 = 1;
++const MAGIC: u32 = 0x5453_5A44; // "DZST"
++const HEADER: usize = 24; // magic, version, length, reserved, checksum
++
++pub enum Stream<'a> {
++    Write(&'a mut Vec<u8>),
++    Read(&'a [u8]),
++}
++
++impl Stream<'_> {
++    pub fn bytes(&mut self, b: &mut [u8]) {
++        match self {
++            Stream::Write(v) => v.extend_from_slice(b),
++            Stream::Read(r) => {
++                // The length was checked before anything was read.
++                let (now, rest) = r.split_at(b.len().min(r.len()));
++                b[..now.len()].copy_from_slice(now);
++                *r = rest;
++            }
++        }
++    }
++}
++
++pub trait Sync {
++    fn sync(&mut self, s: &mut Stream);
++}
++
++macro_rules! ints {
++    ($($t:ty),*) => {$(
++        impl Sync for $t {
++            fn sync(&mut self, s: &mut Stream) {
++                let mut b = self.to_le_bytes();
++                s.bytes(&mut b);
++                *self = <$t>::from_le_bytes(b);
++            }
++        }
++    )*};
++}
++ints!(u8, i8, u16, i16, u32, i32, u64);
++
++impl Sync for bool {
++    fn sync(&mut self, s: &mut Stream) {
++        let mut v = *self as u8;
++        v.sync(s);
++        *self = v != 0;
++    }
++}
++impl Sync for usize {
++    fn sync(&mut self, s: &mut Stream) {
++        let mut v = *self as u32;
++        v.sync(s);
++        *self = v as usize;
++    }
++}
++impl<T: Sync, const N: usize> Sync for [T; N] {
++    fn sync(&mut self, s: &mut Stream) {
++        for v in self {
++            v.sync(s);
++        }
++    }
++}
++impl Sync for Option<u32> {
++    fn sync(&mut self, s: &mut Stream) {
++        let (mut some, mut v) = (self.is_some(), self.unwrap_or(0));
++        some.sync(s);
++        v.sync(s);
++        *self = some.then_some(v);
++    }
++}
++impl Sync for alloc::collections::VecDeque<i8> {
++    fn sync(&mut self, s: &mut Stream) {
++        // A FIFO holds at most 32 samples; the slot is fixed so that every
++        // state has the same size.
++        let mut n = self.len().min(64);
++        n.sync(s);
++        let mut b = [0i8; 64];
++        for (d, v) in b.iter_mut().zip(self.iter()) {
++            *d = *v;
++        }
++        b.sync(s);
++        self.clear();
++        self.extend(&b[..n.min(64)]);
++    }
++}
++
++/// Implements `Sync` field by field.
++#[macro_export]
++macro_rules! sync_fields {
++    ($t:ty { $($f:ident),* $(,)? }) => {
++        impl $crate::state::Sync for $t {
++            fn sync(&mut self, s: &mut $crate::state::Stream) {
++                $( $crate::state::Sync::sync(&mut self.$f, s); )*
++            }
++        }
++    };
++}
++
++fn checksum(b: &[u8]) -> u64 {
++    let mut h = 0xcbf2_9ce4_8422_2325u64;
++    for c in b.chunks(8) {
++        let mut w = [0u8; 8];
++        w[..c.len()].copy_from_slice(c);
++        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x1_0000_01b3);
++        h ^= h >> 29;
++    }
++    h
++}
++
++impl Machine {
++    fn sync_all(&mut self, s: &mut Stream) {
++        self.cpu.sync(s);
++        self.bus.sync(s);
++    }
++
++    /// Append a state to `out`. Call between frames.
++    pub fn save_state(&mut self, out: &mut Vec<u8>) {
++        let start = out.len();
++        out.resize(start + HEADER, 0);
++        self.sync_all(&mut Stream::Write(out));
++        let body = &out[start + HEADER..];
++        let (len, sum) = (body.len() as u32, checksum(body));
++        let head = &mut out[start..start + HEADER];
++        head[0..4].copy_from_slice(&MAGIC.to_le_bytes());
++        head[4..8].copy_from_slice(&VERSION.to_le_bytes());
++        head[8..12].copy_from_slice(&len.to_le_bytes());
++        head[16..24].copy_from_slice(&sum.to_le_bytes());
++    }
++
++    /// Restore a state. A damaged or foreign one is refused and changes nothing.
++    pub fn load_state(&mut self, data: &[u8]) -> bool {
++        if data.len() < HEADER {
++            return false;
++        }
++        let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
++        let body = &data[HEADER..];
++        let mut own = Vec::new();
++        self.sync_all(&mut Stream::Write(&mut own));
++        if u32_at(0) != MAGIC
++            || u32_at(4) != VERSION
++            || u32_at(8) as usize != body.len()
++            || body.len() != own.len()
++            || data[16..24] != checksum(body).to_le_bytes()
++        {
++            return false;
++        }
++        self.sync_all(&mut Stream::Read(body));
++        self.bus.audio_buf.clear();
++        true
++    }
++}
+diff --git a/crates/gba-core/src/vcap.rs b/crates/gba-core/src/vcap.rs
+new file mode 100644
+index 0000000..0554c32
+--- /dev/null
++++ b/crates/gba-core/src/vcap.rs
+@@ -0,0 +1,143 @@
++//! Per-scanline video capture for a GPU renderer.
++//!
++//! The software PPU samples registers, palette, OAM and VRAM at each line's
++//! HBlank. This module records exactly that view of the machine — nothing is
++//! rasterized — so a renderer can draw the whole frame on the GPU afterwards
++//! and still honour every mid-frame change (HBlank DMA, palette splits, OAM
++//! multiplexing, tile streaming).
++//!
++//! Memory is versioned: a line refers to a palette version, an OAM version
++//! and a VRAM page table. A frame without mid-frame writes has one of each.
++
++#[allow(unused_imports)]
++use crate::compat::prelude::*;
++
++use crate::mem::{MemMap, VISIBLE_SCANLINES};
++
++pub const LINES: usize = VISIBLE_SCANLINES as usize;
++/// VRAM is versioned in 2 KB pages (one text screenblock).
++pub const VRAM_PAGE: usize = 2048;
++pub const VRAM_PAGES: usize = 0x1_8000 / VRAM_PAGE;
++/// Display registers 0x00..0x58, as halfwords.
++pub const REGS: usize = 0x58 / 2;
++
++/// One visible line as the PPU saw it at HBlank.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct LineState {
++    pub regs: [u16; REGS],
++    /// BG2X, BG2Y, BG3X, BG3Y accumulators for this line (19.8).
++    pub aff: [i32; 4],
++    pub pal: u16,
++    pub oam: u16,
++    pub vram: u16,
++    /// Bit 0/1: the BG2/BG3 reference point was rewritten for this line.
++    pub aff_written: u16,
++}
++
++const BLANK_LINE: LineState = LineState {
++    regs: [0; REGS],
++    aff: [0; 4],
++    pal: 0,
++    oam: 0,
++    vram: 0,
++    aff_written: 0,
++};
++
++pub struct VideoCapture {
++    pub enabled: bool,
++    pub dirty_pal: bool,
++    pub dirty_oam: bool,
++    dirty_vram: u64,
++    pub lines: [LineState; LINES],
++    /// 1 KB per version.
++    pub pal: Vec<u8>,
++    pub oam: Vec<u8>,
++    /// 2 KB pages; version 0 owns pages 0..48 in address order.
++    pub vram: Vec<u8>,
++    /// `VRAM_PAGES` entries per version: indices into `vram` pages.
++    pub vram_map: Vec<u16>,
++}
++
++impl Default for VideoCapture {
++    fn default() -> Self {
++        VideoCapture {
++            enabled: false,
++            dirty_pal: true,
++            dirty_oam: true,
++            dirty_vram: !0,
++            lines: [BLANK_LINE; LINES],
++            pal: Vec::new(),
++            oam: Vec::new(),
++            vram: Vec::new(),
++            vram_map: Vec::new(),
++        }
++    }
++}
++
++impl VideoCapture {
++    #[inline(always)]
++    pub fn mark_vram(&mut self, offset: usize) {
++        self.dirty_vram |= 1u64 << (offset / VRAM_PAGE);
++    }
++
++    pub fn vram_versions(&self) -> usize {
++        self.vram_map.len() / VRAM_PAGES
++    }
++}
++
++/// Record line `line`. Must run before the line's affine latch/step, at the
++/// same point the software renderer samples memory.
++pub fn capture_scanline(mem: &mut MemMap, line: usize) {
++    let written = mem.aff_dirty[0] as u16 | (mem.aff_dirty[1] as u16) << 1;
++    let blank = mem.io[0] & 0x80 != 0;
++    if !blank {
++        // Idempotent: the renderer or `step_affine` latches again.
++        crate::ppu::latch_affine(mem, line);
++    }
++
++    let cap = &mut mem.vcap;
++    if line == 0 {
++        cap.pal.clear();
++        cap.oam.clear();
++        cap.vram.clear();
++        cap.vram_map.clear();
++        cap.pal.extend_from_slice(&mem.palette);
++        cap.oam.extend_from_slice(&mem.oam);
++        cap.vram.extend_from_slice(&mem.vram);
++        cap.vram_map.extend(0..VRAM_PAGES as u16);
++    } else {
++        if cap.dirty_pal {
++            cap.pal.extend_from_slice(&mem.palette);
++        }
++        if cap.dirty_oam {
++            cap.oam.extend_from_slice(&mem.oam);
++        }
++        if cap.dirty_vram != 0 {
++            let last = cap.vram_map.len() - VRAM_PAGES;
++            cap.vram_map.extend_from_within(last..);
++            let table = last + VRAM_PAGES;
++            let mut dirty = cap.dirty_vram & ((1u64 << VRAM_PAGES) - 1);
++            while dirty != 0 {
++                let page = dirty.trailing_zeros() as usize;
++                dirty &= dirty - 1;
++                cap.vram_map[table + page] = (cap.vram.len() / VRAM_PAGE) as u16;
++                cap.vram
++                    .extend_from_slice(&mem.vram[page * VRAM_PAGE..(page + 1) * VRAM_PAGE]);
++            }
++        }
++    }
++    cap.dirty_pal = false;
++    cap.dirty_oam = false;
++    cap.dirty_vram = 0;
++
++    let out = &mut cap.lines[line];
++    for (i, r) in out.regs.iter_mut().enumerate() {
++        *r = u16::from_le_bytes([mem.io[i * 2], mem.io[i * 2 + 1]]);
++    }
++    out.aff = mem.aff_ref;
++    out.pal = (cap.pal.len() / 0x400 - 1) as u16;
++    out.oam = (cap.oam.len() / 0x400 - 1) as u16;
++    out.vram = (cap.vram_map.len() / VRAM_PAGES - 1) as u16;
++    out.aff_written = if line == 0 { 3 } else { written };
++}
+diff --git a/crates/recomp-core/src/emit.rs b/crates/recomp-core/src/emit.rs
+index 724cb99..5ce73ef 100644
+--- a/crates/recomp-core/src/emit.rs
++++ b/crates/recomp-core/src/emit.rs
+@@ -20,7 +20,7 @@ use armv4t::{AluOp, Cond, Instr, MemOffset, MemWidth, Op, Operand2, Shift, Shift
+ 
+ use crate::analyze::{Analysis, Block};
+ 
+-const PREAMBLE: &str = r#"// Generated by recomp — derivative of the input image; do not distribute.
++pub const PREAMBLE: &str = r#"// Generated by recomp — derivative of the input image; do not distribute.
+ #include <stdint.h>
+ 
+ // The block table is the only thing the play runtime resolves by name. On
+@@ -460,6 +460,93 @@ fn inline_body(cx: &Ctx, instr: &Instr) -> Option<String> {
+     Some(s)
+ }
+ 
++const F_N: u8 = 8;
++const F_Z: u8 = 4;
++const F_C: u8 = 2;
++const F_ALL: u8 = 15;
++
++/// (flags read, flags written) by an instruction as it will be emitted.
++/// Anything that runs in the interpreter shell counts as reading them all.
++fn flag_effects(cx: &Ctx, instr: &Instr) -> (u8, u8) {
++    if inline_body(cx, instr).is_none() {
++        return (F_ALL, 0);
++    }
++    let mut uses = if instr.cond != Cond::Al { F_ALL } else { 0 };
++    let rrx = |op2: &Operand2| {
++        matches!(
++            op2,
++            Operand2::Reg {
++                shift: Shift::Imm {
++                    kind: ShiftKind::Ror,
++                    amount: 0
++                },
++                ..
++            }
++        )
++    };
++    let sets = match &instr.op {
++        Op::Alu { op, s, op2, .. } => {
++            if matches!(op, AluOp::Adc | AluOp::Sbc | AluOp::Rsc) || rrx(op2) {
++                uses |= F_C;
++            }
++            if !*s {
++                0
++            } else if matches!(
++                op,
++                AluOp::And
++                    | AluOp::Eor
++                    | AluOp::Orr
++                    | AluOp::Bic
++                    | AluOp::Mov
++                    | AluOp::Mvn
++                    | AluOp::Tst
++                    | AluOp::Teq
++            ) {
++                let carry = op2_exprs(cx, instr, *op2).is_some_and(|(_, c)| c.is_some());
++                F_N | F_Z | if carry { F_C } else { 0 }
++            } else {
++                F_ALL
++            }
++        }
++        Op::Mul { s: true, .. } | Op::MulLong { s: true, .. } => F_N | F_Z,
++        _ => 0,
++    };
++    // A conditional write may not happen: it cannot kill earlier flags, but
++    // whether its own result matters is still decided by what follows.
++    (uses, sets)
++}
++
++/// The block's instructions with the S bit cleared wherever every flag it
++/// would write is overwritten before anything in the block reads it. Flags
++/// are always exact at block exits, where interrupts and other blocks look.
++fn drop_dead_flags(b: &Block) -> Vec<Instr> {
++    let mut out = b.instrs.clone();
++    let mut scratch = String::new();
++    let cx = Ctx {
++        out: &mut scratch,
++        thumb: b.thumb,
++        cycles: 0,
++    };
++    let mut live = F_ALL;
++    for instr in out.iter_mut().rev() {
++        let (uses, sets) = flag_effects(&cx, instr);
++        // Compares exist only for their flags; a dead one emits as a no-op
++        // either way, so only strip the S bit from value-producing ops.
++        let compare = matches!(instr.op, Op::Alu { op, .. } if op.is_compare());
++        if sets != 0 && sets & live == 0 && !compare {
++            match &mut instr.op {
++                Op::Alu { s, .. } | Op::Mul { s, .. } | Op::MulLong { s, .. } => *s = false,
++                _ => {}
++            }
++        }
++        if instr.cond == Cond::Al {
++            live &= !sets;
++        }
++        live |= uses;
++    }
++    out
++}
++
+ /// Emit one block as a C function.
+ /// Chain-group context: the member key set of the group this block is
+ /// emitted into. Static transfers to members become gotos.
+@@ -582,9 +669,10 @@ fn emit_block(out: &mut String, b: &Block, view: &crate::analyze::View, chain: O
+         thumb: b.thumb,
+         cycles: 0,
+     };
++    let instrs = drop_dead_flags(b);
+     let mut i = 0;
+     while i < b.instrs.len() {
+-        let instr = &b.instrs[i];
++        let instr = &instrs[i];
+         let next = instr.addr.wrapping_add(instr.size());
+         let expect = next | thumb_bit;
+         let last = i + 1 == b.instrs.len();
+@@ -751,7 +839,12 @@ fn emit_block(out: &mut String, b: &Block, view: &crate::analyze::View, chain: O
+ /// stay solo: their entry guards and the audio-HLE hook keys depend on
+ /// per-entry dispatch.
+ fn chain_groups(blocks: &[Block]) -> Vec<Vec<usize>> {
+-    const GROUP_MAX_INSTRS: usize = 8192;
++    // Bigger groups turn more transfers into gotos but cost the C compiler
++    // superlinear time; RECOMP_GROUP_MAX trades one for the other.
++    let group_max: usize = std::env::var("RECOMP_GROUP_MAX")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(8192);
+     let key_idx: std::collections::HashMap<u32, usize> = blocks
+         .iter()
+         .enumerate()
+@@ -794,7 +887,7 @@ fn chain_groups(blocks: &[Block]) -> Vec<Vec<usize>> {
+         let mut cur = Vec::new();
+         let mut instrs = 0usize;
+         for i in members {
+-            if instrs + blocks[i].instrs.len() > GROUP_MAX_INSTRS && !cur.is_empty() {
++            if instrs + blocks[i].instrs.len() > group_max && !cur.is_empty() {
+                 groups.push(std::mem::take(&mut cur));
+                 instrs = 0;
+             }
