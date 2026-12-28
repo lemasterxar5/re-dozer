@@ -19,10 +19,6 @@
 game inside: the cartridge's code is translated to C and compiled for the console's processor, and the whole picture is
 drawn on the GPU with deko3d.
 
-> [!IMPORTANT]
-> **There is no ROM, no NRO and no game code here.** You need your own copy of the European version, and your PC generates
-> the missing part from it.
-
 ## Features
 
 | | |
