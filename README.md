@@ -2,163 +2,145 @@
 
 <img src="assets/banner.png" alt="Re-Dozer" width="100%">
 
-### Un clásico de los taladros, recompilado de forma nativa para Nintendo Switch
+### A drilling classic, natively recompiled for Nintendo Switch
 
-![Plataforma](https://img.shields.io/badge/plataforma-Nintendo%20Switch-f48426?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Nintendo%20Switch-f48426?style=flat-square)
 ![GPU](https://img.shields.io/badge/GPU-deko3d-30b0b0?style=flat-square)
-![Código](https://img.shields.io/badge/C%2B%2B20%20%2B%20Rust-6e7c9c?style=flat-square)
-![Licencia](https://img.shields.io/badge/licencia-MIT%20o%20Apache--2.0-2b1c4a?style=flat-square)
+![Code](https://img.shields.io/badge/C%2B%2B20%20%2B%20Rust-6e7c9c?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-2b1c4a?style=flat-square)
 
-[Qué ofrece](#qué-ofrece) · [Compilar](#compilar) · [Controles](#controles) · [Cómo funciona](#cómo-funciona) · [Estado](#estado) · [English](#english)
+[Features](#features) · [Building](#building) · [Controls](#controls) · [How it works](#how-it-works) · [Status](#status) · [Credits](#credits)
 
 </div>
 
 ---
 
-**Re-Dozer** es un port no oficial de *Drill Dozer* (Game Boy Advance) a Nintendo Switch. No es un emulador con el juego
-dentro: el código del cartucho se traduce a C, se compila para el procesador de la consola y toda la imagen se dibuja en
-la GPU con deko3d.
+**Re-Dozer** is an unofficial port of *Drill Dozer* (Game Boy Advance) to Nintendo Switch. It is not an emulator with the
+game inside: the cartridge's code is translated to C and compiled for the console's processor, and the whole picture is
+drawn on the GPU with deko3d.
 
 > [!IMPORTANT]
-> **Aquí no hay ninguna ROM, ningún NRO ni código del juego.** Necesitas tu propia copia de la versión europea, y es tu PC
-> quien genera a partir de ella lo que falta.
+> **There is no ROM, no NRO and no game code here.** You need your own copy of the European version, and your PC generates
+> the missing part from it.
 
-## Qué ofrece
+## Features
 
 | | |
 |---|---|
-| **16:9 de verdad** | Se ve más nivel a los lados. Nada se estira |
-| **Movimiento fluido** | Dibuja las posiciones intermedias a la frecuencia de la pantalla, sin acelerar el juego |
-| **Modo vóxel 3D** | Cada nivel se convierte en un diorama con volumen y sombras. La cámara se mueve con el stick derecho |
-| **720p y 1080p** | En portátil y en dock, con cambio automático |
-| **6 estados guardados** | Y uno más para deshacer la última carga |
-| **Trucos** | Energía, marchas, salto en el aire, tesoros, zonas… |
-| **Cinco idiomas** | Español, inglés, alemán, francés e italiano, en el menú y en el juego |
-| **Imagen a tu gusto** | Escala entera, colores de GBA y rejilla de píxeles |
-| **Overlays** | Publica los datos que leen Status Monitor, FPSLocker y ReverseNX-RT con SaltyNX |
+| **True 16:9** | Shows more of the level at the sides. Nothing is stretched |
+| **Fluid motion** | Draws the positions in between at the display's refresh rate, without speeding up the game |
+| **3D voxel mode** | Turns every level into a diorama with depth and shadows. The right stick moves the camera |
+| **720p and 1080p** | Handheld and docked, switching automatically |
+| **6 save states** | Plus one more to undo the last load |
+| **Cheats** | Energy, gears, mid-air jumps, treasures, areas and more |
+| **Five languages** | English, Spanish, German, French and Italian, in the menu and in the game |
+| **Your kind of picture** | Integer scaling, GBA colours and a pixel grid |
+| **Overlays** | Publishes the data that Status Monitor, FPSLocker and ReverseNX-RT read through SaltyNX |
 
-## Compilar
+## Building
 
-Las instrucciones son para Windows, desde **Git Bash**.
+These steps are for Windows, from **Git Bash**.
 
-**1. Instala lo necesario**
+**1. Install the tools**
 
-- [devkitPro](https://devkitpro.org/wiki/Getting_Started) con el grupo `switch-dev` (devkitA64, libnx, deko3d, uam)
-- [Rust](https://rustup.rs) y su destino para la consola: `rustup target add aarch64-unknown-none`
-- CMake 3.21 o posterior, y Ninja
+- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with the `switch-dev` group (devkitA64, libnx, deko3d, uam)
+- [Rust](https://rustup.rs) and its target for the console: `rustup target add aarch64-unknown-none`
+- CMake 3.21 or later, and Ninja
 
-Si algo no está en el `PATH` o devkitPro no está en `C:/devkitPro`, indícalo con las variables de `tools/env.sh`.
+If something is not in your `PATH`, or devkitPro is not in `C:/devkitPro`, set the variables listed in `tools/env.sh`.
 
-**2. Prepara el código**
+**2. Prepare and build**
 
 ```bash
 git clone https://github.com/lemasterxar5/re-dozer
 cd re-dozer
-bash scripts/setup.sh                       # descarga gba-recomp y aplica los cambios
-bash scripts/generate.sh "ruta/tu-rom.gba"  # traduce tu ROM a C
-bash scripts/build.sh                       # compila el NRO
+bash scripts/setup.sh                         # downloads gba-recomp and applies the changes
+bash scripts/generate.sh "path/to/your-rom.gba"  # translates your ROM to C
+bash scripts/build.sh                         # builds the NRO
 ```
 
-La primera compilación tarda unos 10 minutos; las siguientes, segundos.
+The first build takes about 10 minutes; later ones take seconds.
 
-La ROM debe ser la europea (En, Fr, De, Es, It). El script comprueba su SHA-256:
+The ROM has to be the European one (En, Fr, De, Es, It). The script checks its SHA-256:
 
 ```
 e6cc0b5212ab52d592b8ee6a536c228759fbf783c4da3b7bfe726099b2fc20b3
 ```
 
-**3. Cópialo a la consola**
+**3. Copy it to the console**
 
 ```
 sdmc:/switch/drilldozer/
-├── drilldozer.nro     de dist/switch/drilldozer/
-└── tu-rom.gba         con cualquier nombre
+├── drilldozer.nro     from dist/switch/drilldozer/
+└── your-rom.gba       any name will do
 ```
 
 > [!WARNING]
-> El NRO y la carpeta `generated/c` contienen código del juego. Son para tu uso personal: no los compartas ni los subas a un fork.
+> The NRO and the `generated/c` folder contain code from the game. They are for your personal use: do not share them or
+> push them to a fork.
 
-## Controles
+## Controls
 
-| Switch | Juego |
+| Switch | Game |
 |---|---|
-| **A** / **B** o **Y** | A / B |
-| **L** o **ZL** / **R** o **ZR** | Girar el taladro |
+| **A** / **B** or **Y** | A / B |
+| **L** or **ZL** / **R** or **ZR** | Spin the drill |
 | **+** / **−** | Start / Select |
-| **L3** o **R3**, o mantener **−** un segundo | Menú del port |
-| Stick derecho | Cámara del modo vóxel |
+| **L3** or **R3**, or hold **−** for a second | Port menu |
+| Right stick | Voxel mode camera |
 
-## Cómo funciona
+## How it works
 
 ```mermaid
 flowchart LR
-    ROM[/Tu ROM/] --> R[dozer-recomp] --> C[Código C] --> NRO[[drilldozer.nro]]
-    RS[dozer-core<br/>memoria, sonido, temporizadores] --> NRO
-    SW[switch<br/>deko3d, menú, audio] --> NRO
+    ROM[/Your ROM/] --> R[dozer-recomp] --> C[C code] --> NRO[[drilldozer.nro]]
+    RS[dozer-core<br/>memory, sound, timers] --> NRO
+    SW[switch<br/>deko3d, menu, audio] --> NRO
 ```
 
-- **CPU.** `dozer-recomp` traduce los bloques de código de la ROM usando las direcciones de `generated/seeds`.
-- **GPU.** Los fondos y los sprites se dibujan con shaders a varias veces la resolución original.
-- **Fluidez.** El juego sigue a 60 pasos por segundo. El port reconoce qué se ha movido y lo coloca en su posición intermedia.
-- **Vóxel.** El volumen sale de la rejilla de colisiones del propio juego. Un trazado de rayos corto, repartido por
-  cuadros de pantalla, evita trabajo donde no hay relieve.
+- **CPU.** `dozer-recomp` translates the ROM's blocks of code, using the addresses in `generated/seeds`.
+- **GPU.** Shaders draw the backgrounds and sprites at several times the original resolution.
+- **Fluid motion.** The game keeps running at 60 steps per second. The port works out what has moved and draws it at the
+  position in between.
+- **Voxels.** The depth comes from the game's own collision grid. A short ray walk, split into screen tiles, skips the
+  work wherever there is no relief.
 
-| Carpeta | Contenido |
+| Folder | Contents |
 |---|---|
-| [`switch/`](switch) | Programa de la consola y shaders |
-| [`rs/`](rs) | Núcleo en Rust y traductor de la ROM |
-| [`bench/`](bench) | Banco de pruebas para PC: compara el port con un intérprete y un PPU por software |
-| [`patches/`](patches) | Cambios hechos a gba-recomp |
+| [`switch/`](switch) | The console program and its shaders |
+| [`rs/`](rs) | The Rust core and the ROM translator |
+| [`bench/`](bench) | PC test bench: compares the port with an interpreter and a software PPU |
+| [`patches/`](patches) | The changes made to gba-recomp |
 
-## Estado
+## Status
 
-Medido en una Switch en dock, a 1080p y con el modo vóxel, durante 18 minutos de juego:
+Measured on a docked Switch at 1080p, in voxel mode, over 18 minutes of play:
 
-| | Media | Disponible a 60 fps |
+| | Average | Available at 60 fps |
 |---|---|---|
-| CPU | 2,6 ms | 16,7 ms |
-| GPU | 9,8 ms | 16,7 ms |
+| CPU | 2.6 ms | 16.7 ms |
+| GPU | 9.8 ms | 16.7 ms |
 
-**Por comprobar o mejorar**
+**Still to check or improve**
 
-- [ ] Medir el modo 2D en una pantalla de 120 Hz. El modo vóxel se queda en 60 fps a propósito.
-- [ ] Completar una partida de principio a fin en la consola.
-- [ ] Seis salas sin rejilla de colisiones se ven en 2D dentro del modo vóxel.
-- [ ] En el modo vóxel, el relieve delata algunos bloques camuflados.
-- [ ] Probar en la consola los shaders compilados con el `uam` oficial. En emulador funcionan; en la consola se ha usado
-      una versión modificada (variable `UAM`).
+- [ ] Measure the 2D mode on a 120 Hz display. The voxel mode stays at 60 fps on purpose.
+- [ ] Finish the game from start to end on the console.
+- [ ] Six rooms without a collision grid are shown in 2D inside the voxel mode.
+- [ ] In voxel mode, the relief gives away some camouflaged blocks.
+- [ ] Try the shaders built with the official `uam` on the console. They work in an emulator; the console has only run
+      those from a modified version (`UAM` variable).
 
-## Créditos
+## Credits
 
-- [**gba-recomp**](https://github.com/JRickey/gba-recomp), de JRickey: el recompilador y el núcleo de GBA en los que se apoya todo.
-- [**devkitPro**](https://devkitpro.org), libnx y deko3d.
-- [**emerald-3ds**](https://github.com/ZallaxDev/emerald-3ds), de ZallaxDev: la inspiración del modo vóxel.
-- La fórmula de los colores de GBA es de Talarubi y byuu.
+- [**gba-recomp**](https://github.com/JRickey/gba-recomp) by JRickey: the recompiler and GBA core that everything stands on.
+- [**devkitPro**](https://devkitpro.org), libnx and deko3d.
+- [**emerald-3ds**](https://github.com/ZallaxDev/emerald-3ds) by ZallaxDev: the inspiration for the voxel mode.
+- The GBA colour formula is by Talarubi and byuu.
 
-## Licencia y aviso legal
+## License and legal notice
 
-El código de este repositorio se ofrece, a tu elección, bajo la licencia [MIT](LICENSE-MIT) o [Apache 2.0](LICENSE-APACHE).
-`patches/` modifica gba-recomp, que conserva su [autoría y licencia](patches/LICENSE-MIT).
+The code in this repository is available under the [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license, at your
+option. `patches/` modifies gba-recomp, which keeps its own [authorship and license](patches/LICENSE-MIT).
 
-Proyecto de aficionados, sin ánimo de lucro y **sin relación con Nintendo ni con Game Freak**, que tampoco lo respaldan.
-*Drill Dozer*, *Game Boy Advance* y *Nintendo Switch* pertenecen a sus respectivos dueños. El banner y el icono son originales.
-
----
-
-## English
-
-**Re-Dozer** is an unofficial native port of *Drill Dozer* (Game Boy Advance) to Nintendo Switch. The game's code is
-statically recompiled to AArch64 and everything is drawn on the GPU with deko3d. It offers expanded 16:9, motion at the
-display's refresh rate, an optional 3D voxel view, save states, cheats and five languages.
-
-**No ROM, NRO or game code is included.** You need your own copy of the European version. From Git Bash on Windows, with
-devkitPro (`switch-dev`), CMake, Ninja and Rust (`aarch64-unknown-none` target) installed:
-
-```bash
-bash scripts/setup.sh
-bash scripts/generate.sh "path/to/your-rom.gba"
-bash scripts/build.sh
-```
-
-Then copy `dist/switch/drilldozer/drilldozer.nro` and your ROM to `sdmc:/switch/drilldozer/`. The NRO and `generated/c`
-contain code from the game: keep them to yourself. Not affiliated with or endorsed by Nintendo or Game Freak.
+This is a non-profit fan project, **not affiliated with or endorsed by Nintendo or Game Freak**. *Drill Dozer*,
+*Game Boy Advance* and *Nintendo Switch* belong to their respective owners. The banner and the icon are original.

@@ -85,9 +85,9 @@ bool findRom(std::vector<uint8_t>& out) {
 
 void explainMissingRom(PadState& pad) {
     consoleInit(nullptr);
-    std::printf("\n  Drill Dozer\n\n  Falta la ROM original (Europa, 8 MB). / The original ROM (Europe) is missing.\n\n"
-                "  Copia tu archivo .gba en / Copy your .gba file to:\n    %s\n\n"
-                "  SHA-256 e6cc0b5212ab52d5...b2fc20b3\n\n  + : salir / exit\n", app::folder.c_str());
+    std::printf("\n  Drill Dozer\n\n  The original ROM (Europe, 8 MB) is missing.\n\n"
+                "  Copy your .gba file to:\n    %s\n\n"
+                "  SHA-256 e6cc0b5212ab52d5...b2fc20b3\n\n  + : exit\n", app::folder.c_str());
     while (appletMainLoop()) {
         padUpdate(&pad);
         if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;

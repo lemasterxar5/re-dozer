@@ -1,4 +1,4 @@
-# icon.ps1 <portada.jpg> <out.jpg>: the cover as the 256x256 JPEG that the console's menu needs
+# icon.ps1 <cover image> <out.jpg>: the cover as the 256x256 JPEG that the console's menu needs
 param([string]$In, [string]$Out)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing

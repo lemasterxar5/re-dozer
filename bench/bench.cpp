@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
         again.read("nonsense\n=\nwide=\ncheat.nope=1\n");
         expect(again == set, "a damaged file changes nothing");
         expect(press('b') == A::Close && !menu.isOpen(), "B closes");
-        menu.notify("Estado 1 guardado");
+        menu.notify("State 1 saved");
         picture(1280, 720);
         std::printf("menu %s: %u failures, %zu quads in the last picture\n", failures ? "FAILED" : "ok", failures, canvas.quads().size());
         return failures != 0;
