@@ -23,7 +23,6 @@ drawn on the GPU with deko3d.
 
 | | |
 |---|---|
-| **True 16:9** | Shows more of the level at the sides. Nothing is stretched |
 | **Fluid motion** | Draws the positions in between at the display's refresh rate, without speeding up the game |
 | **3D voxel mode** | Turns every level into a diorama with depth and shadows. The right stick moves the camera |
 | **720p and 1080p** | Handheld and docked, switching automatically |
